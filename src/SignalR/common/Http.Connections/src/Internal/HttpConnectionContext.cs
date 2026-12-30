@@ -70,6 +70,18 @@ internal sealed partial class HttpConnectionContext : ConnectionContext,
     private Func<AuthenticationRefreshContext, Task<bool>> _onAuthenticationRefresh = DefaultOnAuthenticationRefreshAsync;
     // True only for the WindowsIdentity user clone created by the first long-polling request.
     private bool _ownsUserIdentities;
+    // Count of long-polling POSTs that passed the admission check but have not yet finished publishing their
+    // body to the application pipe. UpdateUserAsync's publish phase drains these before swapping User so a
+    // send admitted under one principal cannot be observed by the pipe reader under a refreshed one.
+    private int _pendingAdmittedSendCount;
+    // Signaled when _pendingAdmittedSendCount reaches zero while a refresh is waiting to publish.
+    private TaskCompletionSource? _pendingAdmittedSendsDrainedTcs;
+    // True while UpdateUserAsync is waiting to publish a refresh. New admitted sends park on
+    // _refreshCompletedTcs until the swap completes so they can never admit under a principal about to be
+    // replaced.
+    private bool _refreshInProgress;
+    // Signaled when a publish phase that set _refreshInProgress finishes (swap, stale, or rejection).
+    private TaskCompletionSource? _refreshCompletedTcs;
     private readonly object _userRefreshCallbackLock = new object();
     private List<UserRefreshedCallbackRegistration>? _userRefreshedCallbacks;
     private readonly object _sendingLock = new object();
@@ -386,34 +398,67 @@ internal sealed partial class HttpConnectionContext : ConnectionContext,
                 UserUpdateResult.AdditionalPolicyRejected);
         }
 
-        // Phase 2: revalidate and publish atomically under the lock. The acceptance decision above was made
-        // against a snapshot; re-check it still reflects the connection's current state before swapping.
+        // Phase 2: drain pending admitted sends, then revalidate+publish atomically under the lock. The
+        // acceptance decision above was made against a snapshot; re-check it still reflects the connection's
+        // current state before swapping. While _refreshInProgress is set, new admitted sends park on
+        // _refreshCompletedTcs so a POST admitted after this phase begins cannot slip in under the outgoing
+        // principal and be observed by the pipe reader under the incoming one.
         ClaimsPrincipal? previouslyOwnedUser = null;
 
-        lock (_userLock)
+        try
         {
-            if (HasValidationStateChanged(authenticationExpiration, previousUserReference, callback))
+            while (true)
             {
-                return UserUpdateResult.Stale;
-            }
+                Task drainTask;
+                lock (_userLock)
+                {
+                    if (HasValidationStateChanged(authenticationExpiration, previousUserReference, callback))
+                    {
+                        return UserUpdateResult.Stale;
+                    }
 
-            if (_ownsUserIdentities && !ReferenceEquals(User, user))
-            {
-                previouslyOwnedUser = User;
-                _ownsUserIdentities = false;
-            }
+                    if (_pendingAdmittedSendCount == 0)
+                    {
+                        if (_ownsUserIdentities && !ReferenceEquals(User, user))
+                        {
+                            previouslyOwnedUser = User;
+                            _ownsUserIdentities = false;
+                        }
 
-            User = user;
-            AuthenticationExpiration = authenticationExpiration;
+                        User = user;
+                        AuthenticationExpiration = authenticationExpiration;
 
-            if (replacementHttpContext is not null)
-            {
-                replacementHttpContext.User = user;
-                HttpContext = replacementHttpContext;
+                        if (replacementHttpContext is not null)
+                        {
+                            replacementHttpContext.User = user;
+                            HttpContext = replacementHttpContext;
+                        }
+                        else if (HttpContext is { } httpContext)
+                        {
+                            httpContext.User = user;
+                        }
+
+                        break;
+                    }
+
+                    _refreshInProgress = true;
+                    _pendingAdmittedSendsDrainedTcs ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    drainTask = _pendingAdmittedSendsDrainedTcs.Task;
+                }
+
+                await drainTask.ConfigureAwait(false);
             }
-            else if (HttpContext is { } httpContext)
+        }
+        finally
+        {
+            // Release any admitted-send waiters whether we published, went stale, or threw. _refreshInProgress
+            // is only set when we parked waiters, so the wake-up is a no-op in the fast path.
+            lock (_userLock)
             {
-                httpContext.User = user;
+                _refreshInProgress = false;
+                var completedTcs = _refreshCompletedTcs;
+                _refreshCompletedTcs = null;
+                completedTcs?.TrySetResult();
             }
         }
 
@@ -497,18 +542,69 @@ internal sealed partial class HttpConnectionContext : ConnectionContext,
     {
         lock (_userLock)
         {
-            if (User is not null)
+            return IsUserAssociatedWithConnectionLocked(user);
+        }
+    }
+
+    // Must be called while holding _userLock.
+    private bool IsUserAssociatedWithConnectionLocked(ClaimsPrincipal user)
+    {
+        if (User is not null)
+        {
+            return IsUserRefreshAcceptedByDefault(User, user);
+        }
+
+        if (!_hasNegotiatedUser)
+        {
+            // No identity has been associated with this connection yet.
+            return true;
+        }
+
+        return UserIdentitySnapshot.Matches(_negotiatedUserIdentity, UserIdentitySnapshot.Capture(user));
+    }
+
+    // Admission for a long-polling POST: atomically re-check that the carrier principal is still associated
+    // with the connection and, on success, record the send as pending so UpdateUserAsync will drain it before
+    // swapping User. Parks on _refreshCompletedTcs while a publish phase is in flight so a POST cannot admit
+    // under a principal about to be replaced. Every successful call must be paired with EndAdmittedSend in a
+    // finally block.
+    internal async Task<bool> TryBeginAdmittedSendAsync(ClaimsPrincipal postingUser)
+    {
+        while (true)
+        {
+            Task refreshTask;
+            lock (_userLock)
             {
-                return IsUserRefreshAcceptedByDefault(User, user);
+                if (!_refreshInProgress)
+                {
+                    if (!IsUserAssociatedWithConnectionLocked(postingUser))
+                    {
+                        return false;
+                    }
+
+                    _pendingAdmittedSendCount++;
+                    return true;
+                }
+
+                _refreshCompletedTcs ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                refreshTask = _refreshCompletedTcs.Task;
             }
 
-            if (!_hasNegotiatedUser)
-            {
-                // No identity has been associated with this connection yet.
-                return true;
-            }
+            await refreshTask.ConfigureAwait(false);
+        }
+    }
 
-            return UserIdentitySnapshot.Matches(_negotiatedUserIdentity, UserIdentitySnapshot.Capture(user));
+    internal void EndAdmittedSend()
+    {
+        lock (_userLock)
+        {
+            Debug.Assert(_pendingAdmittedSendCount > 0);
+            _pendingAdmittedSendCount--;
+            if (_pendingAdmittedSendCount == 0 && _pendingAdmittedSendsDrainedTcs is { } drainTcs)
+            {
+                _pendingAdmittedSendsDrainedTcs = null;
+                drainTcs.TrySetResult();
+            }
         }
     }
 

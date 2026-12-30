@@ -703,82 +703,93 @@ internal sealed partial class HttpConnectionDispatcher
             return;
         }
 
-        if (await RejectIfConnectionUserChangedAsync(connection, context))
+        // Admit the POST against the connection's current principal and record it as a pending admitted send
+        // so a concurrent /refresh can't swap User while the body is still copying to the application pipe.
+        // The pairing EndAdmittedSend is in the finally below.
+        if (!await connection.TryBeginAdmittedSendAsync(context.User))
         {
+            await WriteUserChangedResponseAsync(connection.User, context.User, context);
             return;
         }
 
-        const int bufferSize = 4096;
-
-        await connection.WriteLock.WaitAsync();
-
         try
         {
-            if (connection.Status == HttpConnectionStatus.Disposed)
-            {
-                Log.ConnectionDisposed(_logger, connection.ConnectionId);
+            const int bufferSize = 4096;
 
-                // The connection was disposed
-                context.Response.StatusCode = StatusCodes.Status404NotFound;
-                context.Response.ContentType = "text/plain";
-                return;
-            }
+            await connection.WriteLock.WaitAsync();
 
             try
             {
-                try
+                if (connection.Status == HttpConnectionStatus.Disposed)
                 {
-                    await context.Request.Body.CopyToAsync(connection.ApplicationStream, bufferSize);
-                }
-                catch (InvalidOperationException ex)
-                {
-                    // PipeWriter will throw an error if it is written to while dispose is in progress and the writer has been completed
-                    // Dispose isn't taking WriteLock because it could be held because of backpressure, and calling CancelPendingFlush
-                    // then taking the lock introduces a race condition that could lead to a deadlock
-                    Log.ConnectionDisposedWhileWriteInProgress(_logger, connection.ConnectionId, ex);
-
-                    context.Response.StatusCode = StatusCodes.Status404NotFound;
-                    context.Response.ContentType = "text/plain";
-                    return;
-                }
-                catch (OperationCanceledException)
-                {
-                    // CancelPendingFlush has canceled pending writes caused by backpressure
                     Log.ConnectionDisposed(_logger, connection.ConnectionId);
 
+                    // The connection was disposed
                     context.Response.StatusCode = StatusCodes.Status404NotFound;
                     context.Response.ContentType = "text/plain";
-
-                    // There are no writes anymore (since this is the write "loop")
-                    // So it is safe to complete the writer
-                    // We complete the writer here because we already have the WriteLock acquired
-                    // and it's unsafe to complete outside of the lock
-                    // Other code isn't guaranteed to be able to acquire the lock before another write
-                    // even if CancelPendingFlush is called, and the other write could hang if there is backpressure
-                    connection.Application.Output.Complete();
                     return;
                 }
-                catch (IOException ex)
+
+                try
                 {
-                    // Can occur when the HTTP request is canceled by the client
-                    Log.FailedToReadHttpRequestBody(_logger, connection.ConnectionId, ex);
+                    try
+                    {
+                        await context.Request.Body.CopyToAsync(connection.ApplicationStream, bufferSize);
+                    }
+                    catch (InvalidOperationException ex)
+                    {
+                        // PipeWriter will throw an error if it is written to while dispose is in progress and the writer has been completed
+                        // Dispose isn't taking WriteLock because it could be held because of backpressure, and calling CancelPendingFlush
+                        // then taking the lock introduces a race condition that could lead to a deadlock
+                        Log.ConnectionDisposedWhileWriteInProgress(_logger, connection.ConnectionId, ex);
 
-                    context.Response.StatusCode = StatusCodes.Status400BadRequest;
-                    context.Response.ContentType = "text/plain";
-                    return;
+                        context.Response.StatusCode = StatusCodes.Status404NotFound;
+                        context.Response.ContentType = "text/plain";
+                        return;
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        // CancelPendingFlush has canceled pending writes caused by backpressure
+                        Log.ConnectionDisposed(_logger, connection.ConnectionId);
+
+                        context.Response.StatusCode = StatusCodes.Status404NotFound;
+                        context.Response.ContentType = "text/plain";
+
+                        // There are no writes anymore (since this is the write "loop")
+                        // So it is safe to complete the writer
+                        // We complete the writer here because we already have the WriteLock acquired
+                        // and it's unsafe to complete outside of the lock
+                        // Other code isn't guaranteed to be able to acquire the lock before another write
+                        // even if CancelPendingFlush is called, and the other write could hang if there is backpressure
+                        connection.Application.Output.Complete();
+                        return;
+                    }
+                    catch (IOException ex)
+                    {
+                        // Can occur when the HTTP request is canceled by the client
+                        Log.FailedToReadHttpRequestBody(_logger, connection.ConnectionId, ex);
+
+                        context.Response.StatusCode = StatusCodes.Status400BadRequest;
+                        context.Response.ContentType = "text/plain";
+                        return;
+                    }
+
+                    Log.ReceivedBytes(_logger, connection.ApplicationStream.Length);
                 }
-
-                Log.ReceivedBytes(_logger, connection.ApplicationStream.Length);
+                finally
+                {
+                    // Clear the amount of read bytes so logging is accurate
+                    connection.ApplicationStream.Reset();
+                }
             }
             finally
             {
-                // Clear the amount of read bytes so logging is accurate
-                connection.ApplicationStream.Reset();
+                connection.WriteLock.Release();
             }
         }
         finally
         {
-            connection.WriteLock.Release();
+            connection.EndAdmittedSend();
         }
     }
 

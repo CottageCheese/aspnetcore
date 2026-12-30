@@ -105,12 +105,20 @@ public partial class HubConnectionHandlerTests
 
                 await gate.PostParked.DefaultTimeout();
 
-                // Refresh via the public /refresh endpoint while the admitted POST's body is parked.
-                var refreshResponse = await RefreshAsync(client, url, connectionToken, refreshedToken).DefaultTimeout();
-                Assert.Equal(HttpStatusCode.OK, refreshResponse.StatusCode);
+                // Refresh via the public /refresh endpoint while the admitted POST's body is parked. The
+                // refresh is launched in the background: with the fix in place, publication of the refresh
+                // is drained against the pending admitted send and the response won't complete until the
+                // body is released. The observer's RefreshValidated TCS gives the test a deterministic
+                // checkpoint that the refresh has entered its validate-then-publish phase before we release.
+                var refreshTask = RefreshAsync(client, url, connectionToken, refreshedToken);
+                await observer.RefreshValidated.Task.DefaultTimeout();
 
-                // Release the gated body so the invocation bytes are published and the hub dispatches.
+                // Release the gated body so the invocation bytes are published, the pending-send drain
+                // completes, and the refresh is free to publish the new principal.
                 gate.Release();
+
+                using var refreshResponse = await refreshTask.DefaultTimeout();
+                Assert.Equal(HttpStatusCode.OK, refreshResponse.StatusCode);
 
                 using var invocationPostResponse = await invocationPost.DefaultTimeout();
                 Assert.Equal(HttpStatusCode.OK, invocationPostResponse.StatusCode);
@@ -249,6 +257,11 @@ public partial class HubConnectionHandlerTests
                             {
                                 options.Transports = HttpTransportType.LongPolling;
                                 options.EnableAuthenticationRefresh = true;
+                                options.OnAuthenticationRefresh = ctx =>
+                                {
+                                    observer.RefreshValidated.TrySetResult();
+                                    return Task.FromResult(true);
+                                };
                                 // Bounds the red-test failure mode so a mis-dispatched invocation never hangs
                                 // on a poll waiting to carry its completion back.
                                 options.LongPolling.PollTimeout = TimeSpan.FromSeconds(5);
@@ -281,6 +294,12 @@ public partial class HubConnectionHandlerTests
     private sealed class AdmissionBindingObserver
     {
         public TaskCompletionSource<string> InvocationUserName { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        // Signaled from the OnAuthenticationRefresh callback. Lets the test wait for the /refresh endpoint
+        // to reach the validate-then-publish phase before releasing the gated body, so the race the test
+        // is asserting against actually occurs regardless of whether the fix drains the publish phase.
+        public TaskCompletionSource RefreshValidated { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
