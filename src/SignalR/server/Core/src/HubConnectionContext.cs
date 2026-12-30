@@ -751,6 +751,8 @@ public partial class HubConnectionContext
 
                                 await WriteHandshakeResponseAsync(HandshakeResponseMessage.Empty);
 
+                                Features.Get<IConnectionAdmittedDispatchFeature>()?.OnAdmittedDispatchComplete();
+
                                 return true;
                             }
                             else if (overLength)

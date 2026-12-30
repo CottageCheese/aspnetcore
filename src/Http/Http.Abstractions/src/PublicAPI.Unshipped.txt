@@ -1,1 +1,4 @@
 #nullable enable
+Microsoft.AspNetCore.Connections.Features.IConnectionAdmittedDispatchFeature
+Microsoft.AspNetCore.Connections.Features.IConnectionAdmittedDispatchFeature.OnAdmittedDispatchComplete() -> void
+Microsoft.AspNetCore.Connections.Features.IConnectionAdmittedDispatchFeature.RegisterHubAdmittedDispatch() -> void

@@ -26,6 +26,7 @@ internal sealed partial class HttpConnectionContext : ConnectionContext,
                                      IConnectionTransportFeature,
                                      IConnectionUserFeature,
                                      IConnectionAuthenticationRefreshFeature,
+                                     IConnectionAdmittedDispatchFeature,
                                      IConnectionHeartbeatFeature,
                                      ITransferFormatFeature,
                                      IHttpContextFeature,
@@ -74,7 +75,18 @@ internal sealed partial class HttpConnectionContext : ConnectionContext,
     // body to the application pipe. UpdateUserAsync's publish phase drains these before swapping User so a
     // send admitted under one principal cannot be observed by the pipe reader under a refreshed one.
     private int _pendingAdmittedSendCount;
-    // Signaled when _pendingAdmittedSendCount reaches zero while a refresh is waiting to publish.
+    // Count of admitted sends whose bytes have been flushed to the application pipe but have not yet been
+    // dispatched by the application layer (SignalR hub). The drain in UpdateUserAsync waits for this to
+    // reach zero so the refreshed principal is not published while the hub reader is still about to snapshot
+    // HubCallerContext for an already-admitted message. The application decrements via
+    // OnAdmittedDispatchComplete after each dispatched message.
+    private int _pendingHubAdmittedDispatchCount;
+    // Set when the application layer (SignalR hub) has registered that it will drive OnAdmittedDispatchComplete
+    // once per admitted send. Transports that run without a hub (raw-pipe consumers in tests, non-SignalR apps)
+    // skip hub-side draining so the counter cannot deadlock a refresh.
+    private bool _hubAdmittedDispatchRegistered;
+    // Signaled when _pendingAdmittedSendCount and _pendingHubAdmittedDispatchCount both reach zero while a
+    // refresh is waiting to publish.
     private TaskCompletionSource? _pendingAdmittedSendsDrainedTcs;
     // True while UpdateUserAsync is waiting to publish a refresh. New admitted sends park on
     // _refreshCompletedTcs until the swap completes so they can never admit under a principal about to be
@@ -124,6 +136,7 @@ internal sealed partial class HttpConnectionContext : ConnectionContext,
         Features = new FeatureCollection();
         Features.Set<IConnectionUserFeature>(this);
         Features.Set<IConnectionAuthenticationRefreshFeature>(this);
+        Features.Set<IConnectionAdmittedDispatchFeature>(this);
         Features.Set<IConnectionItemsFeature>(this);
         Features.Set<IConnectionIdFeature>(this);
         Features.Set<IConnectionTransportFeature>(this);
@@ -417,7 +430,7 @@ internal sealed partial class HttpConnectionContext : ConnectionContext,
                         return UserUpdateResult.Stale;
                     }
 
-                    if (_pendingAdmittedSendCount == 0)
+                    if (_pendingAdmittedSendCount == 0 && _pendingHubAdmittedDispatchCount == 0)
                     {
                         if (_ownsUserIdentities && !ReferenceEquals(User, user))
                         {
@@ -583,6 +596,14 @@ internal sealed partial class HttpConnectionContext : ConnectionContext,
                     }
 
                     _pendingAdmittedSendCount++;
+                    // Reserve a hub-dispatch slot for this admitted send only when the hub has registered that
+                    // it will decrement via OnAdmittedDispatchComplete. Without this gate, raw-pipe consumers
+                    // (e.g., transport tests) that never dispatch would leave the counter non-zero and deadlock
+                    // the refresh drain.
+                    if (_hubAdmittedDispatchRegistered)
+                    {
+                        _pendingHubAdmittedDispatchCount++;
+                    }
                     return true;
                 }
 
@@ -600,11 +621,43 @@ internal sealed partial class HttpConnectionContext : ConnectionContext,
         {
             Debug.Assert(_pendingAdmittedSendCount > 0);
             _pendingAdmittedSendCount--;
-            if (_pendingAdmittedSendCount == 0 && _pendingAdmittedSendsDrainedTcs is { } drainTcs)
+            TryCompleteAdmittedDrainLocked();
+        }
+    }
+
+    // Called by the application layer (SignalR hub) once per dispatched message. Decrements the hub-side
+    // reservation so the drain can complete after the message has been dispatched under the admitting
+    // principal. No-op when there is no reservation so non-admitted traffic (handshake, pings on an
+    // already-published principal) does not drive the counter negative.
+    public void RegisterHubAdmittedDispatch()
+    {
+        lock (_userLock)
+        {
+            _hubAdmittedDispatchRegistered = true;
+        }
+    }
+
+    public void OnAdmittedDispatchComplete()
+    {
+        lock (_userLock)
+        {
+            if (_pendingHubAdmittedDispatchCount == 0)
             {
-                _pendingAdmittedSendsDrainedTcs = null;
-                drainTcs.TrySetResult();
+                return;
             }
+            _pendingHubAdmittedDispatchCount--;
+            TryCompleteAdmittedDrainLocked();
+        }
+    }
+
+    private void TryCompleteAdmittedDrainLocked()
+    {
+        if (_pendingAdmittedSendCount == 0
+            && _pendingHubAdmittedDispatchCount == 0
+            && _pendingAdmittedSendsDrainedTcs is { } drainTcs)
+        {
+            _pendingAdmittedSendsDrainedTcs = null;
+            drainTcs.TrySetResult();
         }
     }
 

@@ -203,7 +203,7 @@ internal sealed partial class DefaultHubDispatcher<[DynamicallyAccessedMembers(H
         return true;
     }
 
-    public override Task DispatchMessageAsync(HubConnectionContext connection, HubMessage hubMessage)
+    public override Task DispatchMessageAsync(HubConnectionContext connection, HubMessage hubMessage, HubCallerContext hubCallerContext)
     {
         // Messages are dispatched sequentially and will stop other messages from being processed until they complete.
         // Streaming methods will run sequentially until they start streaming, then they will fire-and-forget allowing other messages to run.
@@ -226,11 +226,11 @@ internal sealed partial class DefaultHubDispatcher<[DynamicallyAccessedMembers(H
 
             case InvocationMessage invocationMessage:
                 Log.ReceivedHubInvocation(_logger, invocationMessage);
-                return ProcessInvocation(connection, invocationMessage, isStreamResponse: false);
+                return ProcessInvocation(connection, invocationMessage, isStreamResponse: false, hubCallerContext);
 
             case StreamInvocationMessage streamInvocationMessage:
                 Log.ReceivedStreamHubInvocation(_logger, streamInvocationMessage);
-                return ProcessInvocation(connection, streamInvocationMessage, isStreamResponse: true);
+                return ProcessInvocation(connection, streamInvocationMessage, isStreamResponse: true, hubCallerContext);
 
             case CancelInvocationMessage cancelInvocationMessage:
                 // Check if there is an associated active invocation or stream and cancel it if it exists.
@@ -332,7 +332,7 @@ internal sealed partial class DefaultHubDispatcher<[DynamicallyAccessedMembers(H
     }
 
     private Task ProcessInvocation(HubConnectionContext connection,
-        HubMethodInvocationMessage hubMethodInvocationMessage, bool isStreamResponse)
+        HubMethodInvocationMessage hubMethodInvocationMessage, bool isStreamResponse, HubCallerContext hubCallerContext)
     {
         if (!_methods.TryGetValue(hubMethodInvocationMessage.Target, out var descriptor))
         {
@@ -356,19 +356,19 @@ internal sealed partial class DefaultHubDispatcher<[DynamicallyAccessedMembers(H
             {
                 return connection.ActiveInvocationLimit.RunAsync(static state =>
                 {
-                    var (dispatcher, descriptor, connection, invocationMessage) = state;
-                    return dispatcher.Invoke(descriptor, connection, invocationMessage, isStreamResponse: false, isStreamCall: false);
-                }, (this, descriptor, connection, hubMethodInvocationMessage)).AsTask();
+                    var (dispatcher, descriptor, connection, invocationMessage, hubCallerContext) = state;
+                    return dispatcher.Invoke(descriptor, connection, invocationMessage, isStreamResponse: false, isStreamCall: false, hubCallerContext);
+                }, (this, descriptor, connection, hubMethodInvocationMessage, hubCallerContext)).AsTask();
             }
             else
             {
-                return Invoke(descriptor, connection, hubMethodInvocationMessage, isStreamResponse, isStreamCall);
+                return Invoke(descriptor, connection, hubMethodInvocationMessage, isStreamResponse, isStreamCall, hubCallerContext);
             }
         }
     }
 
     private async Task<bool> Invoke(HubMethodDescriptor descriptor, HubConnectionContext connection,
-        HubMethodInvocationMessage hubMethodInvocationMessage, bool isStreamResponse, bool isStreamCall)
+        HubMethodInvocationMessage hubMethodInvocationMessage, bool isStreamResponse, bool isStreamCall, HubCallerContext hubCallerContext)
     {
         var methodExecutor = descriptor.MethodExecutor;
 
@@ -382,7 +382,6 @@ internal sealed partial class DefaultHubDispatcher<[DynamicallyAccessedMembers(H
         {
             hubActivator = scope.ServiceProvider.GetRequiredService<IHubActivator<THub>>();
             hub = hubActivator.Create();
-            var hubCallerContext = connection.HubCallerContext;
 
             if (!await IsHubMethodAuthorized(scope.ServiceProvider, hubCallerContext, descriptor, hubMethodInvocationMessage.Arguments, hub))
             {

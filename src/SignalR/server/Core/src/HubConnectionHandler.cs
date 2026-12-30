@@ -490,6 +490,11 @@ public class HubConnectionHandler<[DynamicallyAccessedMembers(Hub.DynamicallyAcc
         connection.BeginClientTimeout();
 
         var binder = new HubConnectionBinder<THub>(_dispatcher, _lifetimeManager, connection);
+        // Set when the transport is coordinating authentication refresh with pending admitted dispatches.
+        // Each dispatched message decrements the transport's reservation so the refresh drain can complete
+        // only after the hub has snapshotted HubCallerContext for every already-admitted message.
+        var admittedDispatchFeature = connection.Features.Get<IConnectionAdmittedDispatchFeature>();
+        admittedDispatchFeature?.RegisterHubAdmittedDispatch();
 
         while (true)
         {
@@ -514,7 +519,17 @@ public class HubConnectionHandler<[DynamicallyAccessedMembers(Hub.DynamicallyAcc
                             connection.StopClientTimeout();
                             // This lets us know the timeout has stopped and we need to re-enable it after dispatching the message
                             messageReceived = true;
-                            await _dispatcher.DispatchMessageAsync(connection, message);
+                            // Snapshot HubCallerContext here so a concurrent ApplyUser (from HandleUserRefreshedAsync)
+                            // cannot swap the principal between parse and invocation dispatch.
+                            var hubCallerContext = connection.HubCallerContext;
+                            try
+                            {
+                                await _dispatcher.DispatchMessageAsync(connection, message, hubCallerContext);
+                            }
+                            finally
+                            {
+                                admittedDispatchFeature?.OnAdmittedDispatchComplete();
+                            }
                         }
 
                         if (messageReceived)
@@ -543,7 +558,17 @@ public class HubConnectionHandler<[DynamicallyAccessedMembers(Hub.DynamicallyAcc
                                 connection.StopClientTimeout();
                                 // This lets us know the timeout has stopped and we need to re-enable it after dispatching the message
                                 messageReceived = true;
-                                await _dispatcher.DispatchMessageAsync(connection, message);
+                                // Snapshot HubCallerContext here so a concurrent ApplyUser (from HandleUserRefreshedAsync)
+                                // cannot swap the principal between parse and invocation dispatch.
+                                var hubCallerContext = connection.HubCallerContext;
+                                try
+                                {
+                                    await _dispatcher.DispatchMessageAsync(connection, message, hubCallerContext);
+                                }
+                                finally
+                                {
+                                    admittedDispatchFeature?.OnAdmittedDispatchComplete();
+                                }
                             }
                             else if (overLength)
                             {
